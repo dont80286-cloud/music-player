@@ -248,6 +248,7 @@ html.ios .volrow{display:none}
 <audio id="au" preload="metadata" playsinline></audio>
 <input type="file" id="files" accept="audio/*,.mp3,.m4a,.flac,.ogg,.opus,.wav,.aac" multiple hidden>
 <input type="file" id="dir" webkitdirectory multiple hidden>
+<input type="file" id="bk" accept=".json,application/json" hidden>
 
 <script>
 const $=s=>document.querySelector(s),au=$('#au');
@@ -300,6 +301,7 @@ folder:'<path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2 2.5h7.5A2.5 2.5 0 0 1 21 9v8.5a2
 sort:'<path d="M4 7h16M7 12h10M10 17h4"/>',grip:'<path d="M4 8h16M4 12h16M4 16h16"/>',
 vlo:'<path class="f" d="M4 9h3l5-4v14l-5-4H4z"/>',
 vhi:'<path class="f" d="M3 9h3l5-4v14l-5-4H3z"/><path d="M15 8.5a5 5 0 0 1 0 7M18 5.5a9 9 0 0 1 0 13"/>',
+upload:'<path d="M12 15V3M7 8l5-5 5 5M4 14v5.5h16V14"/>',restore:'<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5M4 4v4.5h4.5"/><path d="M12 8v4l3 2"/>',
 blank:''};
 function ic(n,c){const s=document.createElement('span');s.className='i'+(c?' '+c:'');s.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+(I[n]||'')+'</svg>';return s}
 function h(tag,a,...kids){const e=document.createElement(tag);if(a)for(const k in a){const v=a[k];if(v==null||v===false)continue;if(k==='class')e.className=v;else if(k.startsWith('on'))e[k]=v;else e.setAttribute(k,v===true?'':v)}
@@ -433,7 +435,9 @@ async function importFiles(list){
     try{rec.id=await st('tracks','readwrite',s=>s.add(rec));tracks.push(rec);n++}
     catch(e){busy('');alert('Couldn’t save to this device’s storage. It may be full.');break}
   }
-  busy('');index();render();toast(n+(n===1?' song':' songs')+' added');
+  busy('');index();
+  const r=await applyPending();render();
+  toast(n+(n===1?' song':' songs')+' added'+(r&&r.matched?' · backup applied to '+r.matched:''));
   if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
 }
 
@@ -506,7 +510,8 @@ const sec=t=>h('h2',{class:'sec'},t);
 const PAGES={
 library(){
   const actions=[cb('plus',libMenu,'Add music')];
-  if(!tracks.length)return {title:'Library',actions,body:[emptyState('Your library is empty','Import songs from your Files. They’re saved on this device and play without internet.',true)]};
+  if(!tracks.length)return {title:'Library',actions,body:[emptyState('Your library is empty','Import songs from your Files. They’re saved on this device and play without internet.',true),
+    h('div',{style:'text-align:center'},h('button',{class:'lnk',onclick:()=>$('#bk').click()},'Restore playlists & tags from a backup')),pendingNote()]};
   const rows=[['Playlists','playlists','playlists'],['Artists','mic','artists'],['Albums','album','albums'],['Songs','note','songs'],['Genres','grid','genres'],['Tags','tag','tags']];
   const seen=new Set(),cards=[];
   for(const t of sorted(tracks,'added')){const k=t.album?'a'+t.album:'s'+t.id;if(seen.has(k))continue;seen.add(k);
@@ -515,6 +520,7 @@ library(){
     if(cards.length>=8)break}
   return {title:'Library',actions,body:[
     h('div',null,rows.map(([l,i,p])=>h('button',{class:'mi',onclick:()=>go({p})},ic(i),h('div',{class:'rb'},h('span',{style:'flex:1'},l),ic('chev','ch'))))),
+    pendingNote(),
     sec('Recently Added'),h('div',{class:'grid'},cards)]};
 },
 songs(pg){
@@ -589,7 +595,77 @@ const songHead=t=>h('div',{class:'shd'},artEl(t,'xs'),h('div',{class:'tx'},h('di
 function libMenu(){actionSheet(null,[
   {label:'Import Songs',icon:'import',fn:()=>$('#files').click()},
   !iOS&&{label:'Import Folder',icon:'folder',fn:()=>$('#dir').click()},
-  {label:'New Playlist',icon:'playlists',fn:()=>newList(true)}])}
+  {label:'New Playlist',icon:'playlists',fn:()=>newList(true)},
+  tracks.length&&{label:'Back Up Playlists & Tags',icon:'upload',fn:exportBackup},
+  {label:'Restore from Backup',icon:'restore',fn:()=>$('#bk').click()}])}
+
+/* ---------- backup & restore of playlists, tags and song info ---------- */
+// Songs are matched by file name + size, then file name, then title + artist.
+const keyOf=t=>t.name+'|'+t.size;
+function getPending(){try{return JSON.parse(lsGet('om-pending')||'null')}catch(e){return null}}
+function setPending(P){if(P&&P.songs.length)lsSet('om-pending',JSON.stringify(P));else{try{localStorage.removeItem('om-pending')}catch(e){}}}
+function pendingNote(){const P=getPending();if(!P)return null;
+  return h('div',{class:'hint'},plural(P.songs.length,'song')+' from your backup haven’t been imported yet. Their playlists and tags will be added automatically when you import them.')}
+function exportBackup(){
+  const P=getPending(),have=new Set(tracks.map(keyOf));
+  const songs=tracks.map(t=>({file:t.name,size:t.size,title:t.title,artist:t.artist,album:t.album,genre:t.genre,tags:t.tags}));
+  if(P)P.songs.forEach(x=>{if(!have.has(x.file+'|'+x.size))songs.push(x)});  // keep songs not re-imported yet
+  const unmatched=new Set(P?P.songs.map(x=>x.file+'|'+x.size):[]);
+  const playlists=lists.map(l=>{const keys=l.ids.map(byId).filter(Boolean).map(keyOf);
+    const bp=P&&P.playlists.find(x=>x.name===l.name);if(bp)bp.songs.forEach(k=>{if(unmatched.has(k)&&!keys.includes(k))keys.push(k)});
+    return {name:l.name,songs:keys}});
+  if(P)P.playlists.forEach(bp=>{if(!lists.some(l=>l.name===bp.name)){const keys=bp.songs.filter(k=>unmatched.has(k));if(keys.length)playlists.push({name:bp.name,songs:keys})}});
+  const data={app:'offline-music',version:1,exported:new Date().toISOString(),songs,playlists};
+  const name='offline-music-backup-'+new Date().toISOString().slice(0,10)+'.json';
+  const blob=new Blob([JSON.stringify(data)],{type:'application/json'}),file=new File([blob],name,{type:'application/json'});
+  const done=()=>{lsSet('om-lastbackup',String(Date.now()));toast('Backup saved')};
+  const download=()=>{const a=h('a',{href:URL.createObjectURL(blob),download:name});document.body.append(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},2000);done()};
+  if(iOS&&navigator.canShare&&navigator.canShare({files:[file]}))
+    navigator.share({files:[file]}).then(done).catch(e=>{if(e&&e.name!=='AbortError')download()});
+  else download();
+}
+async function restoreBackup(f){
+  let d;try{d=JSON.parse(await f.text())}catch(e){}
+  if(!d||d.app!=='offline-music'||!Array.isArray(d.songs)){toast('That file isn’t an Offline Music backup');return}
+  const old=getPending();
+  setPending({songs:d.songs,playlists:d.playlists||[],map:old&&old.map||{}});
+  const r=await applyPending()||{matched:0,left:0,created:0};
+  render();
+  actionSheet(h('div',{class:'shd',style:'display:block'},h('b',null,'Backup restored'),
+    h('div',{class:'t2',style:'margin-top:6px'},plural(r.matched,'song')+' matched'+(r.created?', '+plural(r.created,'playlist')+' created':'')+'.'+
+      (r.left?' '+plural(r.left,'song')+' aren’t in your library yet — import them and their playlists and tags will be added automatically.':''))),
+    [r.left&&{label:'Import Songs Now',icon:'import',fn:()=>$('#files').click()},{label:'OK',icon:'check',fn:()=>{}}]);
+}
+async function applyPending(){
+  const P=getPending();if(!P)return null;if(!tracks.length)return {matched:0,left:P.songs.length,created:0};P.map=P.map||{};
+  const byKey=new Map(),byName=new Map(),byTA=new Map(),used=new Set(Object.values(P.map));
+  tracks.forEach(t=>{if(used.has(t.id))return;byKey.set(keyOf(t),t);const n=(t.name||'').toLowerCase();if(!byName.has(n))byName.set(n,t);
+    const ta=(t.title+'|'+t.artist).toLowerCase();if(!byTA.has(ta))byTA.set(ta,t)});
+  const take=t=>{if(!t||used.has(t.id))return null;used.add(t.id);return t};
+  const left=[],fresh=new Set(),changed=[];
+  for(const s of P.songs){
+    const k=s.file+'|'+s.size,t=take(byKey.get(k))||take(byName.get((s.file||'').toLowerCase()))||take(byTA.get(((s.title||'')+'|'+(s.artist||'')).toLowerCase()));
+    if(!t){left.push(s);continue}
+    P.map[k]=t.id;fresh.add(t.id);
+    Object.assign(t,{title:s.title||t.title,artist:s.artist??t.artist,album:s.album??t.album,genre:s.genre??t.genre,tags:[...new Set([...(t.tags||[]),...(s.tags||[])])]});
+    changed.push(t);
+  }
+  for(const t of changed)try{await saveTrack(t)}catch(e){}
+  let created=0;
+  for(const bp of P.playlists){
+    const ids=bp.songs.map(k=>P.map[k]);
+    if(!ids.some(id=>fresh.has(id)))continue;           // only touch playlists that gained songs this time
+    let l=lists.find(x=>x.name===bp.name);
+    if(!l){l={name:bp.name,ids:[]};l.id=await st('playlists','readwrite',s=>s.add(l));lists.push(l);created++}
+    ids.forEach((id,i)=>{if(!fresh.has(id)||!tmap.has(id)||l.ids.includes(id))return;
+      let at=0;for(let j=i-1;j>=0;j--){const p=l.ids.indexOf(ids[j]);if(p>=0){at=p+1;break}}
+      l.ids.splice(at,0,id)});
+    await saveList(l);
+  }
+  lists.sort((a,b)=>coll(a.name,b.name));
+  P.songs=left;setPending(P);
+  return {matched:fresh.size,left:left.length,created};
+}
 function sortMenu(done){const o=[['title','Title'],['artist','Artist'],['added','Recently Added']];
   actionSheet(h('div',{class:'shd'},h('b',null,'Sort By')),o.map(([k,l])=>({label:l,icon:sortBy===k?'check':'blank',fn:()=>{sortBy=k;lsSet('om-sort',k);done()}})))}
 function songMenu(t,o={}){actionSheet(songHead(t),[
@@ -811,6 +887,7 @@ document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
   if(t==='search'&&tabs.search.length===1){const i=$('#page input');if(i)i.focus()}});
 $('#files').onchange=e=>{importFiles(e.target.files);e.target.value=''};
 $('#dir').onchange=e=>{importFiles(e.target.files);e.target.value=''};
+$('#bk').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)restoreBackup(f)};
 au.onplay=au.onpause=()=>{setPP();posState()};
 au.onended=()=>next(true);
 au.onerror=()=>{const t=byId(cur);if(t&&au.getAttribute('src'))toast('Can’t play “'+t.title+'” on this device')};
